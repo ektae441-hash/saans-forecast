@@ -177,7 +177,6 @@ def find_triggers(diary, past):
     return len(m), out
 
 
-
 def best_window(h, day, start=6, end=21, width=2):
     x = h[(h["date"] == day) & (h["time"].dt.hour >= start) & (h["time"].dt.hour <= end)]
     x = x.sort_values("time").reset_index(drop=True)
@@ -189,6 +188,7 @@ def best_window(h, day, start=6, end=21, width=2):
     def fmt(k):
         a = x["time"][k - width + 1]
         b = x["time"][k] + pd.Timedelta(hours=1)
+
         def hr(t):
             return f"{t.hour % 12 or 12} {'AM' if t.hour < 12 else 'PM'}"
 
@@ -226,6 +226,7 @@ def doctor_report(diary, data, city, n, res, demo):
         "", "This summary is self-reported and does not diagnose or treat anything.",
     ]
     return "\n".join(L)
+
 
 # ---------------------------------------------------------------- html bits
 def gauge(score, lv, label):
@@ -277,8 +278,9 @@ st.markdown(f'<div class="sub">{tx["sub"]}</div>', unsafe_allow_html=True)
 try:
     with st.spinner("..."):
         data, hourly = load(city)
-except Exception:
+except Exception as e:
     st.error(tx["err"])
+    st.exception(e)
     st.stop()
 
 today = pd.Timestamp.now(tz="Asia/Kolkata").date()
