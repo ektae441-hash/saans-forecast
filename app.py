@@ -1,4 +1,5 @@
 import datetime as dt
+import time
 from urllib.parse import quote
 
 import numpy as np
@@ -133,15 +134,38 @@ def level(s):
     return "low" if s < 35 else "med" if s < 65 else "high"
 
 
+def fetch_hourly(url, params):
+    last = None
+    for _ in range(3):
+        try:
+            j = requests.get(url, params=params, timeout=25).json()
+        except Exception as e:
+            last = str(e)
+            time.sleep(1.5)
+            continue
+        if "hourly" in j:
+            return j["hourly"]
+        last = j.get("reason", str(j))
+        time.sleep(1.5)
+    raise RuntimeError(f"{url} failed: {last}")
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def load(city):
     lat, lon = CITIES[city]
     common = {"latitude": lat, "longitude": lon, "past_days": 60, "forecast_days": 7, "timezone": "auto"}
-    aq = requests.get(AQ_URL, params={**common, "hourly": "pm2_5,pm10,ozone"}, timeout=25).json()["hourly"]
-    wx = requests.get(WX_URL, params={**common, "hourly": "temperature_2m,relative_humidity_2m"}, timeout=25).json()["hourly"]
+    aq = fetch_hourly(AQ_URL, {**common, "hourly": "pm2_5,pm10,ozone"})
+    try:
+        wx = fetch_hourly(WX_URL, {**common, "hourly": "temperature_2m,relative_humidity_2m"})
+    except Exception:
+        wx = None
     a = pd.DataFrame(aq)
-    w = pd.DataFrame(wx)
-    h = a.merge(w, on="time", how="outer")
+    if wx is None:
+        a["temperature_2m"] = np.nan
+        a["relative_humidity_2m"] = np.nan
+        h = a
+    else:
+        h = a.merge(pd.DataFrame(wx), on="time", how="outer")
     h["time"] = pd.to_datetime(h["time"])
     h["date"] = h["time"].dt.date
     hourly = h.dropna(subset=["pm2_5"])[["time", "date", "pm2_5"]].reset_index(drop=True)
@@ -153,6 +177,7 @@ def load(city):
     d["o3"] = d["o3"].fillna(0)
     d["temp"] = d["temp"].fillna(25)
     d["hum"] = d["hum"].fillna(50)
+    d["wx_ok"] = wx is not None
     d["score"] = d.apply(lambda r: round(sum(risk_parts(r.pm25, r.pm10, r.o3, r.hum, r.temp).values())), axis=1)
     return d, hourly
 
@@ -282,6 +307,9 @@ except Exception as e:
     st.error(tx["err"])
     st.exception(e)
     st.stop()
+
+if not data["wx_ok"].all():
+    st.caption("Weather (humidity/temperature) unavailable right now. Score uses air-quality data only.")
 
 today = pd.Timestamp.now(tz="Asia/Kolkata").date()
 past = data[data["date"] < today].tail(60).reset_index(drop=True)
