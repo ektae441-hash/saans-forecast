@@ -23,7 +23,7 @@ T = {
     "en": {
         "sub": "Air-quality risk planner for students with asthma",
         "city": "City", "lang": "Language",
-        "tabs": ["🏠 Today", "📝 Exam Forecast", "🧬 My Triggers", "🏫 Teacher View", "🔬 Method"],
+        "tabs": ["🏠 Today", "📝 Exam Forecast", "🗓️ My Day", "🧬 My Triggers", "🏫 Teacher View", "🤖 AI", "🔬 Method"],
         "low": "LOW", "med": "MEDIUM", "high": "HIGH",
         "adv_low": "Air is fine today. Normal routine. Keep your inhaler with you, as always.",
         "adv_med": "Moderate risk. Avoid long hard exercise outdoors. Keep your inhaler handy.",
@@ -59,7 +59,7 @@ T = {
     "hi": {
         "sub": "अस्थमा वाले छात्रों के लिए हवा के जोखिम का प्लानर",
         "city": "शहर", "lang": "भाषा",
-        "tabs": ["🏠 आज", "📝 परीक्षा फोरकास्ट", "🧬 मेरे ट्रिगर", "🏫 टीचर व्यू", "🔬 तरीका"],
+        "tabs": ["🏠 आज", "📝 परीक्षा फोरकास्ट", "🗓️ मेरा दिन", "🧬 मेरे ट्रिगर", "🏫 टीचर व्यू", "🤖 AI", "🔬 तरीका"],
         "low": "कम", "med": "मध्यम", "high": "ज़्यादा",
         "adv_low": "आज हवा ठीक है। सामान्य दिनचर्या रखें। इनहेलर हमेशा की तरह साथ रखें।",
         "adv_med": "मध्यम जोखिम। बाहर लंबी कसरत से बचें। इनहेलर पास रखें।",
@@ -202,6 +202,7 @@ def find_triggers(diary, past):
     return len(m), out
 
 
+
 def best_window(h, day, start=6, end=21, width=2):
     x = h[(h["date"] == day) & (h["time"].dt.hour >= start) & (h["time"].dt.hour <= end)]
     x = x.sort_values("time").reset_index(drop=True)
@@ -213,7 +214,6 @@ def best_window(h, day, start=6, end=21, width=2):
     def fmt(k):
         a = x["time"][k - width + 1]
         b = x["time"][k] + pd.Timedelta(hours=1)
-
         def hr(t):
             return f"{t.hour % 12 or 12} {'AM' if t.hour < 12 else 'PM'}"
 
@@ -251,6 +251,172 @@ def doctor_report(diary, data, city, n, res, demo):
         "", "This summary is self-reported and does not diagnose or treat anything.",
     ]
     return "\n".join(L)
+
+# ---------------------------------------------------------------- AI model
+FEATS = ["pm25", "pm25_l1", "pm25_l2", "pm25_m7", "pm25_s7", "pm10", "o3", "d1", "doy_s", "doy_c"]
+FEAT_NAMES = {
+    "pm25": "PM2.5 today", "pm25_l1": "PM2.5 yesterday", "pm25_l2": "PM2.5 2 days ago",
+    "pm25_m7": "7-day average PM2.5", "pm25_s7": "7-day PM2.5 variation", "pm10": "PM10 today",
+    "o3": "Ozone today", "d1": "Change since yesterday", "doy_s": "Season (sin)", "doy_c": "Season (cos)",
+}
+
+
+def pm_band(v):
+    return "low" if v < 30 else "med" if v <= 60 else "high"
+
+
+def daily_from_hourly(hh):
+    a = pd.DataFrame(hh)
+    a["time"] = pd.to_datetime(a["time"])
+    a["date"] = a["time"].dt.date
+    return a.groupby("date").agg(pm25=("pm2_5", "mean"), pm10=("pm10", "mean"), o3=("ozone", "max")).reset_index()
+
+
+def fetch_history(lat, lon, start, end):
+    frames = []
+    s0 = start
+    while s0 <= end:
+        e0 = min(s0 + dt.timedelta(days=364), end)
+        hh = fetch_hourly(AQ_URL, {
+            "latitude": lat, "longitude": lon, "start_date": s0.isoformat(), "end_date": e0.isoformat(),
+            "hourly": "pm2_5,pm10,ozone", "timezone": "Asia/Kolkata",
+        })
+        frames.append(daily_from_hourly(hh))
+        s0 = e0 + dt.timedelta(days=1)
+    return pd.concat(frames).drop_duplicates("date").sort_values("date").reset_index(drop=True)
+
+
+def make_features(hist):
+    f = hist.copy()
+    f["date"] = pd.to_datetime(f["date"])
+    f = f.set_index("date").asfreq("D").interpolate(limit=3)
+    f["pm25_l1"] = f["pm25"].shift(1)
+    f["pm25_l2"] = f["pm25"].shift(2)
+    f["pm25_m7"] = f["pm25"].rolling(7).mean()
+    f["pm25_s7"] = f["pm25"].rolling(7).std()
+    f["d1"] = f["pm25"] - f["pm25_l1"]
+    doy = f.index.dayofyear
+    f["doy_s"] = np.sin(2 * np.pi * doy / 365.25)
+    f["doy_c"] = np.cos(2 * np.pi * doy / 365.25)
+    return f
+
+
+def build_ai(hist, test_days=90):
+    from sklearn.ensemble import HistGradientBoostingRegressor
+    from sklearn.inspection import permutation_importance
+
+    f = make_features(hist)
+    f = f.loc[: f["pm25"].last_valid_index()]
+    last = f.index[-1]
+    test_start = last - pd.Timedelta(days=test_days - 1)
+    rows, preds, series, imp, n_train = [], [], None, None, 0
+    for h in (1, 2, 3):
+        d = f[FEATS].assign(y=f["pm25"].shift(-h)).dropna()
+        tdate = d.index + pd.Timedelta(days=h)
+        tr, te = d[tdate < test_start], d[tdate >= test_start]
+        mk = lambda: HistGradientBoostingRegressor(max_iter=150, max_depth=4, learning_rate=0.05, random_state=0)
+        m = mk().fit(tr[FEATS], tr["y"])
+        p = m.predict(te[FEATS])
+        y = te["y"].values
+        rows.append({
+            "Days ahead": h,
+            "AI error (MAE, ug/m3)": round(float(np.abs(p - y).mean()), 1),
+            "Baseline: same as today": round(float(np.abs(te["pm25"].values - y).mean()), 1),
+            "Baseline: 7-day average": round(float(np.abs(te["pm25_m7"].values - y).mean()), 1),
+            "AI right on over-limit days (%)": round(float(((p > 60) == (y > 60)).mean() * 100)),
+            "Baseline right (%)": round(float(((te["pm25"].values > 60) == (y > 60)).mean() * 100)),
+        })
+        if h == 1:
+            n_train = len(tr)
+            idx = (te.index + pd.Timedelta(days=1)).date
+            series = pd.DataFrame({"Actual": y, "AI": p, "Baseline (same as today)": te["pm25"].values}, index=idx)
+            pi = permutation_importance(m, te[FEATS], te["y"], n_repeats=5, random_state=0,
+                                        scoring="neg_mean_absolute_error")
+            imp = pd.DataFrame({"Feature": [FEAT_NAMES[c] for c in FEATS], "importance": pi.importances_mean})
+            imp = imp.sort_values("importance", ascending=False)
+        final = mk().fit(d[FEATS], d["y"])
+        x = f[FEATS].iloc[[-1]]
+        if not x.isna().any(axis=None):
+            preds.append(((last + pd.Timedelta(days=h)).date(), max(float(final.predict(x)[0]), 0.0)))
+    return {
+        "preds": preds, "metrics": pd.DataFrame(rows), "series": series, "imp": imp, "n_train": n_train,
+        "test_days": test_days, "span": (hist["date"].min(), last.date()), "last_date": last.date(),
+    }
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def ai_report(city):
+    lat, lon = CITIES[city]
+    today_ = pd.Timestamp.now(tz="Asia/Kolkata").date()
+    start = dt.date(2022, 8, 1)
+    try:
+        hist = fetch_history(lat, lon, start, today_)
+    except Exception:
+        hist = fetch_history(lat, lon, start, today_ - dt.timedelta(days=1))
+    return build_ai(hist)
+
+
+# ---------------------------------------------------------------- day planner
+def hr_label(h):
+    hh = int(h)
+    mm = int(round((h - hh) * 60))
+    return f"{hh % 12 or 12}:{mm:02d} {'AM' if hh < 12 else 'PM'}"
+
+
+def conc_series(hourly, day):
+    x = hourly[hourly["date"] == day].dropna(subset=["pm2_5"])
+    if len(x) < 12:
+        return None
+    return x["time"].dt.hour.values + 0.5, x["pm2_5"].values
+
+
+def avg_conc(ser, start, dur):
+    mins = np.arange(start * 60, (start + dur) * 60, 5) / 60
+    return float(np.interp(mins, ser[0], ser[1]).mean())
+
+
+def dose(ser, start, dur, vent, factor):
+    return avg_conc(ser, start, dur) * vent * factor * dur
+
+
+def smart_plan(ser, plan, open_commute):
+    cv, cf = (3.0, 1.0) if open_commute else (1.0, 0.6)
+    acts = {
+        "to": ("Commute to school", 0.75, cv, cf),
+        "pe": ("PE / outdoor games", 1.0, 5.0, 1.0),
+        "brk": ("Outdoor break", 0.5, 2.0, 1.0),
+        "home": ("Commute home", 0.75, cv, cf),
+    }
+    lo, hi = plan["to"] + 1.0, plan["home"]
+    smart = dict(plan)
+    n_pe, n_bk = acts["pe"], acts["brk"]
+    grid_pe = list(np.arange(lo, hi - n_pe[1] + 1e-9, 0.5)) + [plan["pe"]]
+    grid_bk = list(np.arange(lo, hi - n_bk[1] + 1e-9, 0.5)) + [plan["brk"]]
+    best = None
+    for p in grid_pe:
+        for b in grid_bk:
+            if not (p + n_pe[1] <= b or b + n_bk[1] <= p):
+                continue
+            tot = dose(ser, p, n_pe[1], n_pe[2], n_pe[3]) + dose(ser, b, n_bk[1], n_bk[2], n_bk[3])
+            if best is None or tot < best[0]:
+                best = (tot, float(p), float(b))
+    if best:
+        smart["pe"], smart["brk"] = best[1], best[2]
+    rows, tot_a, tot_b = [], 0.0, 0.0
+    for key, (name, dur, vent, fac) in acts.items():
+        a = dose(ser, plan[key], dur, vent, fac)
+        b = dose(ser, smart[key], dur, vent, fac)
+        tot_a += a
+        tot_b += b
+        rows.append({
+            "Activity": name, "Your time": hr_label(plan[key]),
+            "PM2.5 (yours)": round(avg_conc(ser, plan[key], dur)),
+            "Smart time": hr_label(smart[key]),
+            "PM2.5 (smart)": round(avg_conc(ser, smart[key], dur)),
+            "Dose saved": f"{(1 - b / a) * 100:.0f}%" if a > 0 else "0%",
+        })
+    pe_dose = dose(ser, smart["pe"], 1.0, 5.0, 1.0)
+    return rows, tot_a, tot_b, pe_dose, smart
 
 
 # ---------------------------------------------------------------- html bits
@@ -303,10 +469,15 @@ st.markdown(f'<div class="sub">{tx["sub"]}</div>', unsafe_allow_html=True)
 try:
     with st.spinner("..."):
         data, hourly = load(city)
-except Exception as e:
+except Exception:
     st.error(tx["err"])
-    st.exception(e)
     st.stop()
+
+try:
+    with st.spinner("AI model is learning from past air data (first load takes ~20 s)..."):
+        ai = ai_report(city)
+except Exception:
+    ai = None
 
 if not data["wx_ok"].all():
     st.caption("Weather (humidity/temperature) unavailable right now. Score uses air-quality data only.")
@@ -320,7 +491,7 @@ now = future.iloc[0]
 now_score = int(now["score"])
 now_lv = level(now_score)
 
-tab_home, tab_exam, tab_trig, tab_teacher, tab_method = st.tabs(tx["tabs"])
+tab_home, tab_exam, tab_plan, tab_trig, tab_teacher, tab_ai, tab_method = st.tabs(tx["tabs"])
 
 # ---- Home
 with tab_home:
@@ -330,6 +501,21 @@ with tab_home:
         f'<div class="card" style="border-color:{c}88">{ic} {tx["adv_" + now_lv]}</div>',
         unsafe_allow_html=True,
     )
+    if ai and ai["preds"]:
+        cells = ""
+        for d_, v_ in ai["preds"]:
+            c_, ic_ = LV[pm_band(v_)]
+            cells += (
+                f'<div style="flex:1;text-align:center"><div style="font-size:12px;opacity:.7">{d_:%a %d}</div>'
+                f'<div style="font-size:24px;font-weight:800;color:{c_}">{v_:.0f}</div><div>{ic_}</div></div>'
+            )
+        st.markdown(
+            f'<div class="card"><b>🤖 AI forecast: PM2.5 (µg/m³)</b>'
+            f'<div style="display:flex;gap:8px;margin-top:6px">{cells}</div>'
+            f'<div style="font-size:12px;opacity:.7;margin-top:6px">Machine-learning model trained on past air data. '
+            f'Honest accuracy test: see the AI tab.</div></div>',
+            unsafe_allow_html=True,
+        )
     h_start = max(6, pd.Timestamp.now(tz="Asia/Kolkata").hour + 1) if now["date"] == today else 6
     wnd = best_window(hourly, now["date"], h_start)
     if wnd:
@@ -378,6 +564,45 @@ with tab_exam:
     st.write(tx["replay_txt"].format(h=n_high, n=len(past)))
     st.bar_chart(past.set_index("date")["score"], color="#FF6A00")
     st.caption(tx["replay_note"])
+
+# ---- My Day
+with tab_plan:
+    st.subheader("🗓️ Rebuild my school day around the air")
+    st.caption("Most apps only show today's AQI. Tell us your timetable and we move PE and breaks to the cleanest hours.")
+    days_ = sorted(d_ for d_ in hourly["date"].unique() if d_ >= today)[:4]
+    if not days_:
+        st.info("No hourly forecast available right now.")
+    else:
+        day_ = st.selectbox("Day", days_, format_func=lambda d_: f"{d_:%a %d %b}")
+        opts = [x / 2 for x in range(12, 38)]
+        p_to = st.select_slider("Leave for school", options=opts, value=7.0, format_func=hr_label)
+        p_pe = st.select_slider("PE / outdoor games starts", options=opts, value=11.0, format_func=hr_label)
+        p_brk = st.select_slider("Outdoor break starts", options=opts, value=12.0, format_func=hr_label)
+        p_home = st.select_slider("Leave school for home", options=opts, value=14.0, format_func=hr_label)
+        mode_ = st.radio("How do you travel?", ["Open (walk / cycle / bike / auto)", "Closed (car / AC bus)"])
+        ser = conc_series(hourly, day_)
+        if ser is None:
+            st.info("Not enough hourly data for this day yet.")
+        else:
+            plan = {"to": p_to, "pe": p_pe, "brk": p_brk, "home": p_home}
+            rows, ta, tb, pe_d, smart = smart_plan(ser, plan, mode_.startswith("Open"))
+            saved = (1 - tb / ta) * 100 if ta > 0 else 0
+            st.metric("Outdoor exposure index: your plan to smart plan", f"{ta:.0f} to {tb:.0f}",
+                      delta=f"-{saved:.0f}%", delta_color="inverse")
+            st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+            if tb > 0:
+                st.info(f"If PE can be held indoors on this day, you save another {pe_d / tb * 100:.0f}% of the smart plan's index.")
+            hrs_ = np.arange(5, 21)
+            st.write("**Hour-by-hour PM2.5 (µg/m³)**")
+            st.line_chart(pd.DataFrame({"PM2.5": np.interp(hrs_ + 0.5, ser[0], ser[1])}, index=hrs_))
+            wa_msg = (f"Saans Forecast smart plan {city} {day_:%d %b}: PE at {hr_label(smart['pe'])}, "
+                      f"outdoor break at {hr_label(smart['brk'])}. Outdoor pollution exposure down {saved:.0f}%.")
+            st.link_button("📲 " + tx["wa"], "https://wa.me/?text=" + quote(wa_msg))
+            st.caption(
+                "Index = PM2.5 x breathing effort x hours outdoors. Illustrative breathing-effort assumptions: "
+                "sitting/closed car about 1 (x0.6 indoors-in-vehicle), walking about 3, PE about 5. "
+                "It compares plans; it is not a medical dose. Uses the hourly CAMS air forecast (model values)."
+            )
 
 # ---- Triggers
 with tab_trig:
@@ -438,6 +663,36 @@ with tab_teacher:
     st.caption(f"{city} · {now['date']:%d %b} · PM2.5 {now.pm25:.0f} µg/m³")
     st.caption(tx["teacher_note"])
 
+# ---- AI
+with tab_ai:
+    st.subheader("🤖 AI air forecast")
+    if not ai:
+        st.warning("AI model could not be built right now (history data unavailable). The rest of the app still works.")
+    else:
+        a0, a1 = ai["span"]
+        st.write(
+            f"A gradient-boosted model learns from **{ai['n_train']} days** of {city} air data ({a0} to {a1}) "
+            f"and predicts PM2.5 for the next 3 days. We tested it on the **last {ai['test_days']} days it never saw**."
+        )
+        mt = ai["metrics"]
+        st.dataframe(mt, hide_index=True, use_container_width=True)
+        r1 = mt.iloc[0]
+        gain = (r1["Baseline: same as today"] - r1["AI error (MAE, ug/m3)"]) / r1["Baseline: same as today"] * 100
+        r3 = mt.iloc[2]
+        gain3 = (r3["Baseline: same as today"] - r3["AI error (MAE, ug/m3)"]) / r3["Baseline: same as today"] * 100
+        st.info(
+            f"Tomorrow: AI error is {gain:+.0f}% vs the simple baseline. "
+            f"3 days ahead: {gain3:+.0f}%. (Positive = AI is better. Negative means it is not, and we report that honestly.)"
+        )
+        st.write("**Last 90 days: actual vs AI vs baseline (tomorrow's PM2.5)**")
+        st.line_chart(ai["series"])
+        st.write("**What the AI relies on (permutation importance)**")
+        st.bar_chart(ai["imp"].set_index("Feature")["importance"])
+        st.caption(
+            "The AI predicts air pollution (PM2.5), not any person's health. "
+            "Without the AI there is no forecast beyond what today's reading shows."
+        )
+
 # ---- Method
 with tab_method:
     st.markdown(
@@ -453,6 +708,8 @@ Levels: under 35 LOW, 35-64 MEDIUM, 65 and above HIGH.
 **Personal triggers:** Spearman-style rank correlation between daily symptom severity and that day's air/weather values. Needs at least 10 entries. Correlation is not causation.
 
 **Backtest:** replays our score on the last 60 real days. It shows how often the alert would have fired. It does not prove medical accuracy.
+
+**AI model:** HistGradientBoostingRegressor (scikit-learn) trained per city on daily PM2.5, PM10 and ozone history from Open-Meteo (from Aug 2022), predicting PM2.5 for 1, 2 and 3 days ahead. Evaluated on the last 90 days using a time-based split (no leakage), against two simple baselines. Over-limit means above 60 µg/m³ (India CPCB 24-hour standard; verify).
 
 **Not claimed:** diagnosis, treatment, or prediction of an individual asthma attack.
 """
